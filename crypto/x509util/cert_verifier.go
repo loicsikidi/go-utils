@@ -88,7 +88,8 @@ func (c *VerifierConfig) CheckAndSetDefaults() error {
 }
 
 // NewCertVerifier creates a new certificate verifier with the provided configuration.
-func NewCertVerifier(cfg VerifierConfig) (*CertVerifier, error) {
+func NewCertVerifier(optionalCfg ...VerifierConfig) (*CertVerifier, error) {
+	cfg := goutils.OptionalArg(optionalCfg)
 	if err := cfg.CheckAndSetDefaults(); err != nil {
 		return nil, err
 	}
