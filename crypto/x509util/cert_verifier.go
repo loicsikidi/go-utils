@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	// maxURLsToTry limits the number of URLs to attempt when downloading certificates or CRLs.
-	maxURLsToTry = 5
+	// MaxURLsToTry limits the number of URLs to attempt when downloading certificates or CRLs.
+	MaxURLsToTry = 5
 )
 
 var (
@@ -30,6 +30,7 @@ var (
 	ErrIssuerNotFound     = errors.New("issuer certificate not found")
 	ErrCertificateRevoked = errors.New("certificate is revoked")
 	ErrCRLNotFound        = errors.New("crl not found")
+	ErrNoIssuer           = errors.New("no issuer available to verify the CRL")
 )
 
 // RevocationConfig configures certificate revocation checking behavior.
@@ -169,7 +170,7 @@ func (t *CertVerifier) Verify(ctx context.Context, cert *x509.Certificate, cfg R
 			continue
 		}
 
-		issuer, err := t.findIssuer(ctx, certToCheck, CertificatesAbove(certToCheck, certsToCheck))
+		issuer, err := t.findIssuer(ctx, certToCheck, certsToCheck)
 		if err != nil {
 			return err
 		}
@@ -178,7 +179,7 @@ func (t *CertVerifier) Verify(ctx context.Context, cert *x509.Certificate, cfg R
 			return ErrIssuerNotFound
 		}
 
-		if err := t.checkCertRevocation(ctx, certToCheck, issuer); err != nil {
+		if err := t.checkCertRevocation(ctx, certToCheck, CertificatesAbove(certToCheck, certsToCheck)...); err != nil {
 			return err
 		}
 	}
@@ -186,12 +187,16 @@ func (t *CertVerifier) Verify(ctx context.Context, cert *x509.Certificate, cfg R
 	return nil
 }
 
-func (t *CertVerifier) checkCertRevocation(ctx context.Context, cert *x509.Certificate, issuer *x509.Certificate) error {
+func (t *CertVerifier) checkCertRevocation(ctx context.Context, cert *x509.Certificate, issuers ...*x509.Certificate) error {
 	if len(cert.CRLDistributionPoints) == 0 {
 		return nil
 	}
 
-	crlURLs := parseURLs(cert.CRLDistributionPoints, maxURLsToTry)
+	if len(issuers) == 0 {
+		return ErrNoIssuer
+	}
+
+	crlURLs := parseURLs(cert.CRLDistributionPoints, MaxURLsToTry)
 	for _, crlURL := range crlURLs {
 		crl, err := t.downloader.DownloadCRL(ctx, crlURL)
 		if err != nil {
@@ -202,8 +207,15 @@ func (t *CertVerifier) checkCertRevocation(ctx context.Context, cert *x509.Certi
 			t.afterDownloadHook(crlURL, "crl")
 		}
 
-		if err := crl.Verify(issuer); err != nil {
-			return fmt.Errorf("CRL signature verification failed: %w", err)
+		found := false
+		for _, issuer := range issuers {
+			if err := crl.Verify(issuer); err == nil {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("CRL signature verification failed")
 		}
 
 		if crl.IsRevoked(cert) {
@@ -278,7 +290,7 @@ func (t *CertVerifier) findIssuer(ctx context.Context, cert *x509.Certificate, o
 	t.mu.RUnlock()
 
 	// 4. Download from AIA
-	aiaURLs := parseURLs(cert.IssuingCertificateURL, maxURLsToTry)
+	aiaURLs := parseURLs(cert.IssuingCertificateURL, MaxURLsToTry)
 	for _, aiaURL := range aiaURLs {
 		issuer, err := t.downloader.DownloadCertificate(ctx, aiaURL)
 		if err != nil {
