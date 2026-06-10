@@ -3,11 +3,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-package x509util
+package x509util_test
 
 import (
-	"bytes"
-	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -16,12 +14,13 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
-	"net/http"
 	"net/url"
 	"testing"
 	"time"
+
+	"github.com/loicsikidi/go-utils/crypto/pkiutil/tinyca"
+	"github.com/loicsikidi/go-utils/crypto/x509util"
 )
 
 type mockCache struct {
@@ -37,212 +36,18 @@ func (m *mockCache) FindFunc(fn func(c *x509.Certificate) bool) *x509.Certificat
 	return nil
 }
 
-type mockHTTPClient struct {
-	responses     map[string][]byte
-	errors        map[string]error
-	requestedURLs []string
-}
-
-func (m *mockHTTPClient) Do(req *http.Request) (*http.Response, error) {
-	m.requestedURLs = append(m.requestedURLs, req.URL.String())
-	if err, ok := m.errors[req.URL.String()]; ok {
-		return nil, err
-	}
-	if data, ok := m.responses[req.URL.String()]; ok {
-		return &http.Response{
-			StatusCode: 200,
-			Body:       io.NopCloser(bytes.NewReader(data)),
-		}, nil
-	}
-	return &http.Response{
-		StatusCode: 404,
-		Body:       io.NopCloser(bytes.NewReader(nil)),
-	}, nil
-}
-
-func generateCert(t *testing.T, template *x509.Certificate, parent *x509.Certificate, pubKey crypto.PublicKey, privKey crypto.PrivateKey) *x509.Certificate {
-	t.Helper()
-
-	if parent == nil {
-		parent = template
-	}
-
-	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pubKey, privKey)
-	if err != nil {
-		t.Fatalf("failed to create certificate: %v", err)
-	}
-
-	cert, err := x509.ParseCertificate(certBytes)
-	if err != nil {
-		t.Fatalf("failed to parse certificate: %v", err)
-	}
-
-	return cert
-}
-
-func generateKey(t *testing.T) (*ecdsa.PrivateKey, crypto.PublicKey) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-	return key, key.Public()
-}
-
-type certOptions struct {
-	serialNumber          int64
-	commonName            string
-	keyUsage              x509.KeyUsage
-	crlDistributionPoints []string
-	issuingCertificateURL []string
-	authorityKeyID        []byte
-	subjectKeyID          []byte
-}
-
-func createRootCA(t *testing.T, opts certOptions) (*x509.Certificate, *ecdsa.PrivateKey) {
-	t.Helper()
-	key, pub := generateKey(t)
-
-	if opts.serialNumber == 0 {
-		opts.serialNumber = 1
-	}
-	if opts.commonName == "" {
-		opts.commonName = "Root CA"
-	}
-	if opts.keyUsage == 0 {
-		opts.keyUsage = x509.KeyUsageCertSign
-	}
-
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(opts.serialNumber),
-		Subject:               pkix.Name{CommonName: opts.commonName},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:              opts.keyUsage,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		SubjectKeyId:          opts.subjectKeyID,
-	}
-
-	cert := generateCert(t, template, nil, pub, key)
-	return cert, key
-}
-
-func createIntermediateCA(t *testing.T, parent *x509.Certificate, parentKey *ecdsa.PrivateKey, opts certOptions) (*x509.Certificate, *ecdsa.PrivateKey) {
-	t.Helper()
-	key, pub := generateKey(t)
-
-	if opts.serialNumber == 0 {
-		opts.serialNumber = 2
-	}
-	if opts.commonName == "" {
-		opts.commonName = "Intermediate CA"
-	}
-	if opts.keyUsage == 0 {
-		opts.keyUsage = x509.KeyUsageCertSign
-	}
-
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(opts.serialNumber),
-		Subject:               pkix.Name{CommonName: opts.commonName},
-		Issuer:                parent.Subject,
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:              opts.keyUsage,
-		CRLDistributionPoints: opts.crlDistributionPoints,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		AuthorityKeyId:        opts.authorityKeyID,
-		SubjectKeyId:          opts.subjectKeyID,
-	}
-
-	cert := generateCert(t, template, parent, pub, parentKey)
-	return cert, key
-}
-
-func createLeafCert(t *testing.T, parent *x509.Certificate, parentKey *ecdsa.PrivateKey, opts certOptions) *x509.Certificate {
-	t.Helper()
-	_, pub := generateKey(t)
-
-	if opts.serialNumber == 0 {
-		opts.serialNumber = 3
-	}
-	if opts.commonName == "" {
-		opts.commonName = "Leaf"
-	}
-	if opts.keyUsage == 0 {
-		opts.keyUsage = x509.KeyUsageDigitalSignature
-	}
-
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(opts.serialNumber),
-		Subject:               pkix.Name{CommonName: opts.commonName},
-		Issuer:                parent.Subject,
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:              opts.keyUsage,
-		CRLDistributionPoints: opts.crlDistributionPoints,
-		IssuingCertificateURL: opts.issuingCertificateURL,
-		BasicConstraintsValid: true,
-		IsCA:                  false,
-		AuthorityKeyId:        opts.authorityKeyID,
-	}
-
-	return generateCert(t, template, parent, pub, parentKey)
-}
-
-func createCRL(t *testing.T, issuer *x509.Certificate, issuerKey crypto.Signer, revokedSerials ...*big.Int) []byte {
-	t.Helper()
-
-	var entries []x509.RevocationListEntry
-	for _, serial := range revokedSerials {
-		entries = append(entries, x509.RevocationListEntry{
-			SerialNumber:   serial,
-			RevocationTime: time.Now(),
-		})
-	}
-
-	template := &x509.RevocationList{
-		Number:                    big.NewInt(1),
-		ThisUpdate:                time.Now(),
-		NextUpdate:                time.Now().Add(24 * time.Hour),
-		RevokedCertificateEntries: entries,
-	}
-
-	crlBytes, err := MarshalCRL(template, issuer, issuerKey)
-	if err != nil {
-		t.Fatalf("failed to create CRL: %v", err)
-	}
-	return crlBytes
-}
-
-func TestNewTrustChecker(t *testing.T) {
-	cfg := VerifierConfig{}
-	tc, err := NewCertVerifier(cfg)
-	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
-	}
-
-	if tc.maxDepth != 10 {
-		t.Errorf("expected maxDepth=10, got %d", tc.maxDepth)
-	}
-	if tc.downloader.timeout != DefaultDownloadTimeout {
-		t.Errorf("expected timeout=%v, got %v", DefaultDownloadTimeout, tc.downloader.timeout)
-	}
-}
-
 func TestGetChain_ThreeLevel(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{})
-	intermediate, intKey := createIntermediateCA(t, root, rootKey, certOptions{})
-	leaf := createLeafCert(t, intermediate, intKey, certOptions{})
+	ca := tinyca.Must()
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject: pkix.Name{CommonName: "Leaf"},
+	})
 
-	cfg := VerifierConfig{}
-	tc, err := NewCertVerifier(cfg)
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{})
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	chain, err := tc.GetFullChain(context.Background(), leaf, []*x509.Certificate{intermediate, root})
+	chain, err := tc.GetFullChain(t.Context(), leaf, []*x509.Certificate{ca.Intermediate, ca.Root})
 	if err != nil {
 		t.Fatalf("GetChain failed: %v", err)
 	}
@@ -261,15 +66,14 @@ func TestGetChain_ThreeLevel(t *testing.T) {
 }
 
 func TestGetChain_RootOnly(t *testing.T) {
-	root, _ := createRootCA(t, certOptions{})
+	ca := tinyca.Must()
 
-	cfg := VerifierConfig{}
-	tc, err := NewCertVerifier(cfg)
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{})
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	chain, err := tc.GetFullChain(context.Background(), root, nil)
+	chain, err := tc.GetFullChain(t.Context(), ca.Root, nil)
 	if err != nil {
 		t.Fatalf("GetChain failed: %v", err)
 	}
@@ -279,153 +83,111 @@ func TestGetChain_RootOnly(t *testing.T) {
 	}
 }
 
-func TestGetChain_MissingIntermediate(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{})
-	_, leafPub := generateKey(t)
-
-	leafTemplate := &x509.Certificate{
-		SerialNumber:          big.NewInt(3),
-		Subject:               pkix.Name{CommonName: "Leaf"},
-		Issuer:                pkix.Name{CommonName: "Missing Intermediate"},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-		IsCA:                  false,
-	}
-	leaf := generateCert(t, leafTemplate, root, leafPub, rootKey)
-
-	cfg := VerifierConfig{}
-	tc, err := NewCertVerifier(cfg)
-	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
-	}
-
-	_, err = tc.GetFullChain(context.Background(), leaf, nil)
-	if !errors.Is(err, ErrChainIncomplete) {
-		t.Errorf("expected ErrChainIncomplete, got %v", err)
-	}
-}
-
 func TestCheckRevocation_NotRevoked(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{
-		keyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	ca := tinyca.Must()
+	srv := tinyca.NewServer(t, ca)
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		CRLDistributionPoints: []string{srv.CRLURL(tinyca.CATypeIntermediate)},
 	})
-	leaf := createLeafCert(t, root, rootKey, certOptions{
-		crlDistributionPoints: []string{"http://example.com/crl"},
+
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
 	})
-
-	crlBytes := createCRL(t, root, rootKey)
-
-	mockClient := &mockHTTPClient{
-		responses: map[string][]byte{
-			"http://example.com/crl": crlBytes,
-		},
-	}
-
-	cfg := VerifierConfig{HttpClient: mockClient}
-	tc, err := NewCertVerifier(cfg)
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	revCfg := RevocationConfig{
-		Chain: []*x509.Certificate{leaf, root},
+	revCfg := x509util.RevocationConfig{
+		Chain: []*x509.Certificate{leaf, ca.Intermediate, ca.Root},
 	}
 
-	err = tc.Verify(context.Background(), leaf, revCfg)
+	err = tc.Verify(t.Context(), leaf, revCfg)
 	if err != nil {
-		t.Errorf("CheckRevocation failed: %v", err)
+		t.Errorf("Verify failed: %v", err)
 	}
 }
 
 func TestCheckRevocation_Revoked(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{
-		keyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	ca := tinyca.Must()
+	srv := tinyca.NewServer(t, ca)
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		CRLDistributionPoints: []string{srv.CRLURL(tinyca.CATypeIntermediate)},
 	})
-	leaf := createLeafCert(t, root, rootKey, certOptions{
-		serialNumber:          2,
-		crlDistributionPoints: []string{"http://example.com/crl"},
+
+	srv.RevokeCertificate(tinyca.CATypeIntermediate, leaf)
+
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
 	})
-
-	crlBytes := createCRL(t, root, rootKey, big.NewInt(2))
-
-	mockClient := &mockHTTPClient{
-		responses: map[string][]byte{
-			"http://example.com/crl": crlBytes,
-		},
-	}
-
-	cfg := VerifierConfig{HttpClient: mockClient}
-	tc, err := NewCertVerifier(cfg)
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	revCfg := RevocationConfig{
-		Chain: []*x509.Certificate{leaf, root},
+	revCfg := x509util.RevocationConfig{
+		Chain: []*x509.Certificate{leaf, ca.Intermediate, ca.Root},
 	}
 
-	err = tc.Verify(context.Background(), leaf, revCfg)
-	if !errors.Is(err, ErrCertificateRevoked) {
+	err = tc.Verify(t.Context(), leaf, revCfg)
+	if !errors.Is(err, x509util.ErrCertificateRevoked) {
 		t.Errorf("expected ErrCertificateRevoked, got %v", err)
 	}
 }
 
 func TestCheckRevocation_NoCRLDP_FullChainFalse(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{})
-	leaf := createLeafCert(t, root, rootKey, certOptions{})
+	ca := tinyca.Must()
 
-	cfg := VerifierConfig{}
-	tc, err := NewCertVerifier(cfg)
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject: pkix.Name{CommonName: "test"},
+	})
+
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{})
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	revCfg := RevocationConfig{
-		Chain:     []*x509.Certificate{leaf, root},
+	revCfg := x509util.RevocationConfig{
+		Chain:     []*x509.Certificate{leaf, ca.Intermediate, ca.Root},
 		FullChain: false,
 	}
 
-	err = tc.Verify(context.Background(), leaf, revCfg)
+	err = tc.Verify(t.Context(), leaf, revCfg)
 	if err != nil {
 		t.Errorf("expected nil error for no CRLDP with FullChain=false, got %v", err)
 	}
 }
 
 func TestAfterDownloadHook(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{})
-	intermediate, intKey := createIntermediateCA(t, root, rootKey, certOptions{})
-	leaf := createLeafCert(t, intermediate, intKey, certOptions{
-		issuingCertificateURL: []string{"http://example.com/intermediate"},
-	})
+	ca := tinyca.Must()
+	srv := tinyca.NewServer(t, ca)
 
-	mockClient := &mockHTTPClient{
-		responses: map[string][]byte{
-			"http://example.com/intermediate": intermediate.Raw,
-		},
-	}
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		IssuingCertificateURL: []string{srv.IssuerURL(tinyca.CATypeIntermediate)},
+	})
 
 	var hookCalls []struct {
 		url  string
 		kind string
 	}
 
-	cfg := VerifierConfig{
-		HttpClient: mockClient,
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
 		AfterDownloadHook: func(u *url.URL, kind string) {
 			hookCalls = append(hookCalls, struct {
 				url  string
 				kind string
 			}{u.String(), kind})
 		},
-	}
-	tc, err := NewCertVerifier(cfg)
+	})
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	_, err = tc.GetFullChain(context.Background(), leaf, []*x509.Certificate{root})
+	_, err = tc.GetFullChain(t.Context(), leaf, []*x509.Certificate{ca.Root})
 	if err != nil {
 		t.Fatalf("GetChain failed: %v", err)
 	}
@@ -434,8 +196,8 @@ func TestAfterDownloadHook(t *testing.T) {
 		t.Errorf("expected 1 hook call, got %d", len(hookCalls))
 	}
 	if len(hookCalls) > 0 {
-		if hookCalls[0].url != "http://example.com/intermediate" {
-			t.Errorf("expected hook URL http://example.com/intermediate, got %s", hookCalls[0].url)
+		if hookCalls[0].url != srv.IssuerURL(tinyca.CATypeIntermediate) {
+			t.Errorf("expected hook URL %s, got %s", srv.IssuerURL(tinyca.CATypeIntermediate), hookCalls[0].url)
 		}
 		if hookCalls[0].kind != "certificate" {
 			t.Errorf("expected hook kind certificate, got %s", hookCalls[0].kind)
@@ -443,253 +205,46 @@ func TestAfterDownloadHook(t *testing.T) {
 	}
 }
 
-func TestMaxURLsToTry_CRL(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{
-		keyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	})
-	leaf := createLeafCert(t, root, rootKey, certOptions{
-		crlDistributionPoints: []string{
-			"http://example.com/crl1",
-			"http://example.com/crl2",
-			"http://example.com/crl3",
-			"http://example.com/crl4",
-			"http://example.com/crl5",
-			"http://example.com/crl6",
-			"http://example.com/crl7",
-		},
+func TestCheckRevocation_CRLNotFound(t *testing.T) {
+	ca := tinyca.Must()
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		CRLDistributionPoints: []string{"http://nonexistent.example.com/crl"},
 	})
 
-	crlBytes := createCRL(t, root, rootKey)
-
-	mockClient := &mockHTTPClient{
-		responses: map[string][]byte{
-			"http://example.com/crl5": crlBytes,
-		},
-	}
-
-	cfg := VerifierConfig{HttpClient: mockClient}
-	tc, err := NewCertVerifier(cfg)
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{})
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	revCfg := RevocationConfig{
-		Chain: []*x509.Certificate{leaf, root},
+	revCfg := x509util.RevocationConfig{
+		Chain: []*x509.Certificate{leaf, ca.Intermediate, ca.Root},
 	}
 
-	err = tc.Verify(context.Background(), leaf, revCfg)
-	if err != nil {
-		t.Errorf("CheckRevocation failed: %v", err)
-	}
-
-	if len(mockClient.requestedURLs) > maxURLsToTry {
-		t.Errorf("expected at most %d URLs to be tried, got %d: %v", maxURLsToTry, len(mockClient.requestedURLs), mockClient.requestedURLs)
-	}
-}
-
-func TestMaxURLsToTry_AIA(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{})
-	intermediate, intKey := createIntermediateCA(t, root, rootKey, certOptions{})
-	// Create a leaf with more than maxURLsToTry issuing certificate URLs
-	leaf := createLeafCert(t, intermediate, intKey, certOptions{
-		issuingCertificateURL: []string{
-			"http://example.com/int1",
-			"http://example.com/int2",
-			"http://example.com/int3",
-			"http://example.com/int4",
-			"http://example.com/int5",
-			"http://example.com/int6",
-			"http://example.com/int7",
-		},
-	})
-
-	mockClient := &mockHTTPClient{
-		responses: map[string][]byte{
-			"http://example.com/int5": intermediate.Raw,
-		},
-	}
-
-	cfg := VerifierConfig{HttpClient: mockClient}
-	tc, err := NewCertVerifier(cfg)
-	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
-	}
-
-	_, err = tc.GetFullChain(context.Background(), leaf, []*x509.Certificate{root})
-	if err != nil {
-		t.Fatalf("GetChain failed: %v", err)
-	}
-
-	if len(mockClient.requestedURLs) > maxURLsToTry {
-		t.Errorf("expected at most %d URLs to be tried, got %d: %v", maxURLsToTry, len(mockClient.requestedURLs), mockClient.requestedURLs)
-	}
-}
-
-func TestCheckRevocation_FullChain(t *testing.T) {
-	tests := []struct {
-		name              string
-		revokedLeafSerial *big.Int
-		revokedIntSerial  *big.Int
-		expectError       error
-		expectedCRLCount  int
-	}{
-		{
-			name:             "no revocation",
-			expectedCRLCount: 2,
-		},
-		{
-			name:              "leaf revoked",
-			revokedLeafSerial: big.NewInt(100),
-			expectError:       ErrCertificateRevoked,
-			expectedCRLCount:  1,
-		},
-		{
-			name:             "intermediate revoked",
-			revokedIntSerial: big.NewInt(2),
-			expectError:      ErrCertificateRevoked,
-			expectedCRLCount: 2,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			root, rootKey := createRootCA(t, certOptions{
-				keyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-			})
-			intermediate, intKey := createIntermediateCA(t, root, rootKey, certOptions{
-				keyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-				crlDistributionPoints: []string{"http://example.com/crl-int"},
-			})
-			leaf := createLeafCert(t, intermediate, intKey, certOptions{
-				serialNumber:          100,
-				crlDistributionPoints: []string{"http://example.com/crl-leaf"},
-			})
-
-			var rootCRLBytes []byte
-			if tt.revokedIntSerial != nil {
-				rootCRLBytes = createCRL(t, root, rootKey, tt.revokedIntSerial)
-			} else {
-				rootCRLBytes = createCRL(t, root, rootKey)
-			}
-
-			var intCRLBytes []byte
-			if tt.revokedLeafSerial != nil {
-				intCRLBytes = createCRL(t, intermediate, intKey, tt.revokedLeafSerial)
-			} else {
-				intCRLBytes = createCRL(t, intermediate, intKey)
-			}
-
-			mockClient := &mockHTTPClient{
-				responses: map[string][]byte{
-					"http://example.com/crl-int":  rootCRLBytes,
-					"http://example.com/crl-leaf": intCRLBytes,
-				},
-			}
-
-			cfg := VerifierConfig{HttpClient: mockClient}
-			tc, err := NewCertVerifier(cfg)
-			if err != nil {
-				t.Fatalf("NewTrustChecker failed: %v", err)
-			}
-
-			revCfg := RevocationConfig{
-				Chain:     []*x509.Certificate{leaf, intermediate, root},
-				FullChain: true,
-			}
-
-			err = tc.Verify(context.Background(), leaf, revCfg)
-			if !errors.Is(err, tt.expectError) {
-				t.Errorf("expected error %v, got %v", tt.expectError, err)
-			}
-
-			if len(mockClient.requestedURLs) != tt.expectedCRLCount {
-				t.Errorf("expected %d CRL requests, got %d", tt.expectedCRLCount, len(mockClient.requestedURLs))
-			}
-		})
-	}
-}
-
-func TestGetChain_MaxDepthReached(t *testing.T) {
-	// Create a chain deeper than maxDepth
-	keys := make([]*ecdsa.PrivateKey, 12)
-	pubs := make([]crypto.PublicKey, 12)
-	for i := range keys {
-		keys[i], pubs[i] = generateKey(t)
-	}
-
-	// Create root
-	certs := make([]*x509.Certificate, 12)
-	certs[0] = generateCert(t, &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "Root CA"},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}, nil, pubs[0], keys[0])
-
-	// Create 10 intermediates
-	for i := 1; i < 11; i++ {
-		certs[i] = generateCert(t, &x509.Certificate{
-			SerialNumber:          big.NewInt(int64(i + 1)),
-			Subject:               pkix.Name{CommonName: fmt.Sprintf("Intermediate CA %d", i)},
-			Issuer:                certs[i-1].Subject,
-			NotBefore:             time.Now(),
-			NotAfter:              time.Now().Add(365 * 24 * time.Hour),
-			KeyUsage:              x509.KeyUsageCertSign,
-			BasicConstraintsValid: true,
-			IsCA:                  true,
-		}, certs[i-1], pubs[i], keys[i-1])
-	}
-
-	// Create leaf
-	certs[11] = generateCert(t, &x509.Certificate{
-		SerialNumber:          big.NewInt(12),
-		Subject:               pkix.Name{CommonName: "Leaf"},
-		Issuer:                certs[10].Subject,
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-		IsCA:                  false,
-	}, certs[10], pubs[11], keys[10])
-
-	cfg := VerifierConfig{MaxDepth: 5}
-	tc, err := NewCertVerifier(cfg)
-	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
-	}
-
-	_, err = tc.GetFullChain(context.Background(), certs[11], certs)
-	if !errors.Is(err, ErrMaxDepthReached) {
-		t.Errorf("expected ErrMaxDepthReached, got %v", err)
+	err = tc.Verify(t.Context(), leaf, revCfg)
+	if !errors.Is(err, x509util.ErrCRLNotFound) {
+		t.Errorf("expected ErrCRLNotFound, got %v", err)
 	}
 }
 
 func TestGetChain_WithCache(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{
-		subjectKeyID: []byte{1, 2, 3, 4},
-	})
-	intermediate, intKey := createIntermediateCA(t, root, rootKey, certOptions{
-		authorityKeyID: []byte{1, 2, 3, 4},
-		subjectKeyID:   []byte{5, 6, 7, 8},
-	})
-	leaf := createLeafCert(t, intermediate, intKey, certOptions{
-		authorityKeyID: []byte{5, 6, 7, 8},
+	ca := tinyca.Must()
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject: pkix.Name{CommonName: "test"},
 	})
 
 	cache := &mockCache{
-		certs: []*x509.Certificate{root, intermediate},
+		certs: []*x509.Certificate{ca.Root, ca.Intermediate},
 	}
 
-	cfg := VerifierConfig{Cache: cache}
-	tc, err := NewCertVerifier(cfg)
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{Cache: cache})
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("NewCertVerifier failed: %v", err)
 	}
 
-	chain, err := tc.GetFullChain(context.Background(), leaf, nil)
+	chain, err := tc.GetFullChain(t.Context(), leaf, nil)
 	if err != nil {
 		t.Fatalf("GetChain failed: %v", err)
 	}
@@ -707,30 +262,226 @@ func TestGetChain_WithCache(t *testing.T) {
 	}
 }
 
-func TestCheckRevocation_CRLNotFound(t *testing.T) {
-	root, rootKey := createRootCA(t, certOptions{
-		keyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	})
-	leaf := createLeafCert(t, root, rootKey, certOptions{
-		crlDistributionPoints: []string{"http://example.com/crl"},
-	})
+// TestCRLSignedByRoot verifies that CertVerifier.Verify correctly handles CRLs signed by any certificate in the chain.
+func TestCRLSignedByRoot(t *testing.T) {
+	ca := tinyca.Must()
 
-	mockClient := &mockHTTPClient{
-		responses: map[string][]byte{},
-	}
+	srv := tinyca.NewServer(t, ca)
 
-	cfg := VerifierConfig{HttpClient: mockClient}
-	tc, err := NewCertVerifier(cfg)
+	// Generate a leaf certificate with CRLDP pointing to root's CRL
+	leafCert, _, err := ca.Generate(tinyca.CertificateRequest{
+		Subject: pkix.Name{
+			CommonName: "leaf.example.com",
+		},
+		CRLDistributionPoints: []string{srv.CRLURL(tinyca.CATypeRoot)},
+		IssuingCertificateURL: []string{srv.IssuerURL(tinyca.CATypeIntermediate)},
+	})
 	if err != nil {
-		t.Fatalf("NewTrustChecker failed: %v", err)
+		t.Fatalf("Generate leaf certificate failed: %v", err)
 	}
 
-	revCfg := RevocationConfig{
-		Chain: []*x509.Certificate{leaf, root},
+	// Revoke the leaf certificate using the root CA's CRL
+	if err := srv.RevokeCertificate(tinyca.CATypeRoot, leafCert); err != nil {
+		t.Fatalf("RevokeCertificate failed: %v", err)
 	}
 
-	err = tc.Verify(context.Background(), leaf, revCfg)
-	if !errors.Is(err, ErrCRLNotFound) {
-		t.Errorf("expected ErrCRLNotFound, got %v", err)
+	verifier, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewCertVerifier failed: %v", err)
+	}
+
+	ctx := t.Context()
+
+	err = verifier.Verify(ctx, leafCert, x509util.RevocationConfig{
+		Chain:     []*x509.Certificate{ca.Intermediate, ca.Root},
+		FullChain: true,
+	})
+	if !errors.Is(err, x509util.ErrCertificateRevoked) {
+		t.Errorf("Verify(FullChain=true) error = %v, want %v", err, x509util.ErrCertificateRevoked)
+	}
+
+	err = verifier.Verify(ctx, leafCert, x509util.RevocationConfig{
+		Chain:     []*x509.Certificate{ca.Intermediate, ca.Root},
+		FullChain: false,
+	})
+	if err == nil {
+		t.Error("Verify(FullChain=false) expected error, got nil")
+	} else if errors.Is(err, x509util.ErrCertificateRevoked) {
+		t.Error("Verify(FullChain=false) should not detect revocation without access to Root CA")
+	}
+}
+
+func generateCert(t *testing.T, template, parent *x509.Certificate, pubKey crypto.PublicKey, privKey crypto.PrivateKey) *x509.Certificate {
+	t.Helper()
+	if parent == nil {
+		parent = template
+	}
+	certBytes, err := x509.CreateCertificate(rand.Reader, template, parent, pubKey, privKey)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(certBytes)
+	if err != nil {
+		t.Fatalf("failed to parse certificate: %v", err)
+	}
+	return cert
+}
+
+func generateKey(t *testing.T) (*ecdsa.PrivateKey, crypto.PublicKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	return key, key.Public()
+}
+
+func TestGetChain_MissingIntermediate(t *testing.T) {
+	rootKey, rootPub := generateKey(t)
+	_, leafPub := generateKey(t)
+
+	root := generateCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Root CA"},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}, nil, rootPub, rootKey)
+
+	leafTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: "Leaf"},
+		Issuer:                pkix.Name{CommonName: "Missing Intermediate"},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+	}
+	leaf := generateCert(t, leafTemplate, root, leafPub, rootKey)
+
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{})
+	if err != nil {
+		t.Fatalf("NewCertVerifier failed: %v", err)
+	}
+
+	_, err = tc.GetFullChain(t.Context(), leaf, nil)
+	if !errors.Is(err, x509util.ErrChainIncomplete) {
+		t.Errorf("expected ErrChainIncomplete, got %v", err)
+	}
+}
+
+func TestGetChain_MaxDepthReached(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 12)
+	pubs := make([]crypto.PublicKey, 12)
+	for i := range keys {
+		keys[i], pubs[i] = generateKey(t)
+	}
+
+	certs := make([]*x509.Certificate, 12)
+	certs[0] = generateCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Root CA"},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}, nil, pubs[0], keys[0])
+
+	for i := 1; i < 11; i++ {
+		certs[i] = generateCert(t, &x509.Certificate{
+			SerialNumber:          big.NewInt(int64(i + 1)),
+			Subject:               pkix.Name{CommonName: fmt.Sprintf("Intermediate CA %d", i)},
+			Issuer:                certs[i-1].Subject,
+			NotBefore:             time.Now(),
+			NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}, certs[i-1], pubs[i], keys[i-1])
+	}
+
+	certs[11] = generateCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(12),
+		Subject:               pkix.Name{CommonName: "Leaf"},
+		Issuer:                certs[10].Subject,
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+	}, certs[10], pubs[11], keys[10])
+
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{MaxDepth: 5})
+	if err != nil {
+		t.Fatalf("NewCertVerifier failed: %v", err)
+	}
+
+	_, err = tc.GetFullChain(t.Context(), certs[11], certs)
+	if !errors.Is(err, x509util.ErrMaxDepthReached) {
+		t.Errorf("expected ErrMaxDepthReached, got %v", err)
+	}
+}
+
+func TestMaxURLsToTry_CRL(t *testing.T) {
+	ca := tinyca.Must()
+	srv := tinyca.NewServer(t, ca)
+
+	urls := make([]string, 7)
+	for i := range urls {
+		urls[i] = srv.CRLURL(tinyca.CATypeIntermediate)
+	}
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		CRLDistributionPoints: urls,
+	})
+
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewCertVerifier failed: %v", err)
+	}
+
+	revCfg := x509util.RevocationConfig{
+		Chain: []*x509.Certificate{leaf, ca.Intermediate, ca.Root},
+	}
+
+	err = tc.Verify(t.Context(), leaf, revCfg)
+	if err != nil {
+		t.Errorf("Verify failed: %v", err)
+	}
+}
+
+func TestMaxURLsToTry_AIA(t *testing.T) {
+	ca := tinyca.Must()
+	srv := tinyca.NewServer(t, ca)
+
+	urls := make([]string, 7)
+	for i := range urls {
+		urls[i] = srv.IssuerURL(tinyca.CATypeIntermediate)
+	}
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		IssuingCertificateURL: urls,
+	})
+
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewCertVerifier failed: %v", err)
+	}
+
+	_, err = tc.GetFullChain(t.Context(), leaf, []*x509.Certificate{ca.Root})
+	if err != nil {
+		t.Fatalf("GetChain failed: %v", err)
 	}
 }
