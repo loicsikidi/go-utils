@@ -6,6 +6,9 @@
 package tinyca
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"io"
@@ -569,5 +572,35 @@ func TestCRLNumberAutoIncrement(t *testing.T) {
 	}
 	if len(crl3.RevokedCertificateEntries) != 2 {
 		t.Errorf("CRL has %d revoked certificates, want 2", len(crl3.RevokedCertificateEntries))
+	}
+}
+
+func TestExternalSigner(t *testing.T) {
+	ca := Must()
+
+	externalKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Generate external key failed: %v", err)
+	}
+
+	req := CertificateRequest{
+		Subject: pkix.Name{
+			CommonName: "external.example.com",
+		},
+		DNSNames: []string{"external.example.com"},
+		Signer:   externalKey,
+	}
+
+	cert, returnedSigner, err := ca.Generate(req)
+	if err != nil {
+		t.Fatalf("Generate() with external signer failed: %v", err)
+	}
+
+	if cert == nil {
+		t.Fatal("Certificate is nil")
+	}
+
+	if returnedSigner != externalKey {
+		t.Error("Returned signer is not the provided external signer")
 	}
 }
