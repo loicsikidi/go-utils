@@ -69,7 +69,9 @@ type CertVerifier struct {
 	afterDownloadHook func(url *url.URL, kind string)
 	// downloadedCerts keeps track of certificates that have been downloaded to avoid redundant downloads.
 	downloadedCerts map[string]*x509.Certificate
-	// mu protects concurrent access to downloadedCerts.
+	// downloadedCRLs keeps track of CRLs that have been downloaded to avoid redundant downloads.
+	downloadedCRLs map[string]CRL
+	// mu protects concurrent access to downloadedCerts and downloadedCRLs.
 	mu sync.RWMutex
 }
 
@@ -103,6 +105,7 @@ func NewCertVerifier(optionalCfg ...VerifierConfig) (*CertVerifier, error) {
 		cache:             cfg.Cache,
 		afterDownloadHook: cfg.AfterDownloadHook,
 		downloadedCerts:   make(map[string]*x509.Certificate),
+		downloadedCRLs:    make(map[string]CRL),
 	}, nil
 }
 
@@ -188,6 +191,33 @@ func (t *CertVerifier) Verify(ctx context.Context, cert *x509.Certificate, cfg R
 	return nil
 }
 
+func (t *CertVerifier) getCRL(ctx context.Context, crlURL *url.URL) (CRL, error) {
+	urlString := crlURL.String()
+
+	t.mu.RLock()
+	cachedCRL, exists := t.downloadedCRLs[urlString]
+	t.mu.RUnlock()
+
+	if exists {
+		return cachedCRL, nil
+	}
+
+	crl, err := t.downloader.DownloadCRL(ctx, crlURL)
+	if err != nil {
+		return nil, err
+	}
+
+	t.mu.Lock()
+	t.downloadedCRLs[urlString] = crl
+	t.mu.Unlock()
+
+	if t.afterDownloadHook != nil {
+		t.afterDownloadHook(crlURL, "crl")
+	}
+
+	return crl, nil
+}
+
 func (t *CertVerifier) checkCertRevocation(ctx context.Context, cert *x509.Certificate, issuers ...*x509.Certificate) error {
 	if len(cert.CRLDistributionPoints) == 0 {
 		return nil
@@ -199,13 +229,9 @@ func (t *CertVerifier) checkCertRevocation(ctx context.Context, cert *x509.Certi
 
 	crlURLs := parseURLs(cert.CRLDistributionPoints, MaxURLsToTry)
 	for _, crlURL := range crlURLs {
-		crl, err := t.downloader.DownloadCRL(ctx, crlURL)
+		crl, err := t.getCRL(ctx, crlURL)
 		if err != nil {
 			continue
-		}
-
-		if t.afterDownloadHook != nil {
-			t.afterDownloadHook(crlURL, "crl")
 		}
 
 		found := false
