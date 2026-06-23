@@ -153,9 +153,15 @@ func (c *CA) Generate(req CertificateRequest) (*x509.Certificate, crypto.Signer,
 		return nil, nil, fmt.Errorf("invalid request: %w", err)
 	}
 
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, fmt.Errorf("generate leaf key: %w", err)
+	var leafKey crypto.Signer
+	if req.Signer != nil {
+		leafKey = req.Signer
+	} else {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("generate leaf key: %w", err)
+		}
+		leafKey = key
 	}
 
 	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
@@ -191,7 +197,7 @@ func (c *CA) Generate(req CertificateRequest) (*x509.Certificate, crypto.Signer,
 		template.IssuingCertificateURL = req.IssuingCertificateURL
 	}
 
-	leafCertDER, err := x509.CreateCertificate(rand.Reader, template, c.Intermediate, &leafKey.PublicKey, c.IntermediateKey)
+	leafCertDER, err := x509.CreateCertificate(rand.Reader, template, c.Intermediate, leafKey.Public(), c.IntermediateKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create leaf certificate: %w", err)
 	}
@@ -222,6 +228,10 @@ type CertificateRequest struct {
 	ExtKeyUsage           []x509.ExtKeyUsage
 	CRLDistributionPoints []string
 	IssuingCertificateURL []string
+	// Signer is an optional external signer.
+	// When provided, it is used instead of generating a new private key.
+	// This is useful when the private key is stored in a secure device (e.g., YubiKey, TPM).
+	Signer crypto.Signer
 }
 
 // CheckAndSetDefaults validates and sets default values for the request.
