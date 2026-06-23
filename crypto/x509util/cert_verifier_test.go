@@ -485,3 +485,114 @@ func TestMaxURLsToTry_AIA(t *testing.T) {
 		t.Fatalf("GetChain failed: %v", err)
 	}
 }
+
+func TestCRLCaching_Simple(t *testing.T) {
+	ca := tinyca.Must()
+	srv := tinyca.NewServer(t, ca)
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		CRLDistributionPoints: []string{srv.CRLURL(tinyca.CATypeIntermediate)},
+	})
+
+	crlDownloadCount := 0
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
+		AfterDownloadHook: func(u *url.URL, kind string) {
+			if kind == "crl" {
+				crlDownloadCount++
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCertVerifier failed: %v", err)
+	}
+
+	revCfg := x509util.RevocationConfig{
+		Chain: []*x509.Certificate{leaf, ca.Intermediate, ca.Root},
+	}
+
+	// First verification should download the CRL
+	err = tc.Verify(t.Context(), leaf, revCfg)
+	if err != nil {
+		t.Errorf("first Verify failed: %v", err)
+	}
+
+	if crlDownloadCount != 1 {
+		t.Errorf("expected 1 CRL download after first verification, got %d", crlDownloadCount)
+	}
+
+	// Second verification should use cached CRL
+	err = tc.Verify(t.Context(), leaf, revCfg)
+	if err != nil {
+		t.Errorf("second Verify failed: %v", err)
+	}
+
+	if crlDownloadCount != 1 {
+		t.Errorf("expected 1 CRL download after second verification, got %d", crlDownloadCount)
+	}
+}
+
+func TestCRLCaching_FullChain(t *testing.T) {
+	ca := tinyca.Must()
+	srv := tinyca.NewServer(t, ca)
+
+	intermediateCRLURL := srv.CRLURL(tinyca.CATypeIntermediate)
+	rootCRLURL := srv.CRLURL(tinyca.CATypeRoot)
+
+	leaf, _, _ := ca.Generate(tinyca.CertificateRequest{
+		Subject:               pkix.Name{CommonName: "test"},
+		CRLDistributionPoints: []string{intermediateCRLURL},
+	})
+
+	// Modify the intermediate to have a CRL distribution point
+	ca.Intermediate.CRLDistributionPoints = []string{rootCRLURL}
+
+	crlDownloadCount := 0
+	crlURLs := make(map[string]int)
+	tc, err := x509util.NewCertVerifier(x509util.VerifierConfig{
+		HttpClient: srv.Client(),
+		AfterDownloadHook: func(u *url.URL, kind string) {
+			if kind == "crl" {
+				crlDownloadCount++
+				crlURLs[u.String()]++
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCertVerifier failed: %v", err)
+	}
+
+	revCfg := x509util.RevocationConfig{
+		Chain:     []*x509.Certificate{leaf, ca.Intermediate, ca.Root},
+		FullChain: true,
+	}
+
+	// First verification should download both CRLs
+	err = tc.Verify(t.Context(), leaf, revCfg)
+	if err != nil {
+		t.Errorf("first Verify failed: %v", err)
+	}
+
+	if crlDownloadCount != 2 {
+		t.Errorf("expected 2 CRL downloads after first verification, got %d", crlDownloadCount)
+	}
+
+	if crlURLs[intermediateCRLURL] != 1 {
+		t.Errorf("expected 1 download for intermediate CRL, got %d", crlURLs[intermediateCRLURL])
+	}
+
+	if crlURLs[rootCRLURL] != 1 {
+		t.Errorf("expected 1 download for root CRL, got %d", crlURLs[rootCRLURL])
+	}
+
+	// Second verification should use cached CRLs
+	err = tc.Verify(t.Context(), leaf, revCfg)
+	if err != nil {
+		t.Errorf("second Verify failed: %v", err)
+	}
+
+	if crlDownloadCount != 2 {
+		t.Errorf("expected 2 CRL downloads after second verification (no new downloads), got %d", crlDownloadCount)
+	}
+}
