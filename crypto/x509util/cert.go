@@ -5,7 +5,11 @@
 
 package x509util
 
-import "crypto/x509"
+import (
+	"crypto/x509"
+
+	"github.com/loicsikidi/go-utils/crypto/keyutil"
+)
 
 // IsRoot checks if a certificate is a root certificate.
 func IsRoot(cert *x509.Certificate) bool {
@@ -41,4 +45,12 @@ func CertificatesAbove(cert *x509.Certificate, chain []*x509.Certificate) []*x50
 
 	// Return all certificates above (including root if present)
 	return chain[index+1:]
+}
+
+// MatchPublicKey checks if the cert's public matches the given public key.
+func MatchPublicKey(cert *x509.Certificate, pub any) bool {
+	if cert == nil {
+		return false
+	}
+	return keyutil.Equal(cert.PublicKey, pub)
 }
