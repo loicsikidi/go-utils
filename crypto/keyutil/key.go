@@ -14,6 +14,9 @@ import (
 	"fmt"
 )
 
+// Equal reports whether x and y are equal keys.
+//
+// For unsupported types, Equal returns false.
 func Equal(x, y any) bool {
 	switch xx := x.(type) {
 	case ed25519.PublicKey:
@@ -43,6 +46,9 @@ func Equal(x, y any) bool {
 	}
 }
 
+// Public extracts the public key from a private key.
+//
+// Returns an error if the key type is not supported.
 func Public(priv crypto.PrivateKey) (crypto.PublicKey, error) {
 	switch k := priv.(type) {
 	case crypto.Signer:
@@ -52,6 +58,7 @@ func Public(priv crypto.PrivateKey) (crypto.PublicKey, error) {
 	}
 }
 
+// MustPublic is like [Public] but panics if the key type is not supported.
 func MustPublic(priv crypto.PrivateKey) crypto.PublicKey {
 	pub, err := Public(priv)
 	if err != nil {
